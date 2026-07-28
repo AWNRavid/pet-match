@@ -31,7 +31,12 @@ yarn-error.*
 *.pem
 
 # local env files
+# Store credentials live in .env; .env.example documents the names and IS
+# committed. Without the plain `.env` rule below, real API keys would be
+# committed on the next `git add`.
+.env
 .env*.local
+!.env.example
 
 # typescript
 *.tsbuildinfo
