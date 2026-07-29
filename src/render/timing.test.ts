@@ -1,4 +1,5 @@
 import { ANIM, stepSpeedFactor } from './animationConfig';
+import { BEAM_LIFE_MS, SHOCKWAVE_LIFE_MS } from './particleLogic';
 
 /**
  * Guards the cascade clock.
@@ -78,5 +79,39 @@ describe('stepSpeedFactor', () => {
     // The gentle slope is what keeps a chain reaction looking smooth rather
     // than accelerating into a blur.
     expect(stepSpeedFactor(3)).toBeGreaterThanOrEqual(0.75);
+  });
+});
+
+/**
+ * Booster dwell.
+ *
+ * Regression guard for a reported bug: every booster looked like the animals
+ * simply vanished, with no effect at all. A tapped booster emits its trigger
+ * with no match beside it, and the trigger advanced the clock by nothing — so
+ * the `fall` that followed was scheduled at the very same instant and the tiles
+ * dropped straight through the explosion.
+ */
+describe('booster dwell', () => {
+  it('holds the board long enough for a blast to register', () => {
+    // Zero was the bug. Anything under a frame or two would be no better.
+    expect(ANIM.boosterDwell).toBeGreaterThan(100);
+  });
+
+  it('outlasts the tile clear it plays over', () => {
+    // Otherwise the tiles finish shrinking and start falling while the ring is
+    // still expanding — visually the same failure as having no dwell.
+    expect(ANIM.boosterDwell).toBeGreaterThanOrEqual(ANIM.clear);
+  });
+
+  it('does not wait for the whole effect to finish', () => {
+    // The dwell buys enough time to SEE the blast start, not to watch it end.
+    // Making a child wait out a 600ms ring before the board moves would break
+    // the pacing this file exists to protect.
+    expect(ANIM.boosterDwell).toBeLessThan(SHOCKWAVE_LIFE_MS);
+    expect(ANIM.boosterDwell).toBeLessThan(BEAM_LIFE_MS);
+  });
+
+  it('costs less than a fall, so a booster never feels slower than a match', () => {
+    expect(ANIM.boosterDwell).toBeLessThan(ANIM.fall);
   });
 });

@@ -23,6 +23,18 @@ export const ANIM = {
    * slab; with it, tiles feel like independent falling objects.
    */
   fallStaggerPerCol: 15,
+  /**
+   * How long a booster's blast holds the board before the tiles fall.
+   *
+   * A trigger used not to advance the clock at all, so the `fall` that follows
+   * was scheduled at the same instant as the clear: the tiles started dropping
+   * while the explosion was still expanding, and the effect was never seen. The
+   * complaint was exactly that — "the animals just vanish, no animation".
+   *
+   * Kept short. This is dead time for the player, and a child waiting is the
+   * thing this whole config file is tuned against.
+   */
+  boosterDwell: 220,
 } as const;
 
 /** Scale a matched tile shrinks to before disappearing. */

@@ -1,30 +1,31 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from "react";
+import { Easing, makeMutable, withDelay, withSequence, withTiming, type SharedValue } from "react-native-reanimated";
+import { getCell } from "../game/board";
+import { petVisual } from "../game/pets";
+import { Board, Cell, GameEvent, Position, PowerUp } from "../game/types";
+import { ANIM, CLEAR_SCALE, SPAWN_SCALE, stepSpeedFactor } from "./animationConfig";
+import type { TileAnim } from "./AnimatedPetSprite";
+import type { LiveParticle } from "./Particles";
 import {
-  Easing,
-  makeMutable,
-  withDelay,
-  withSequence,
-  withTiming,
-  type SharedValue,
-} from 'react-native-reanimated';
-import { getCell } from '../game/board';
-import { petVisual } from '../game/pets';
-import { Board, Cell, GameEvent, Position, PowerUp } from '../game/types';
-import { ANIM, CLEAR_SCALE, SPAWN_SCALE, stepSpeedFactor } from './animationConfig';
-import type { TileAnim } from './AnimatedPetSprite';
-import type { LiveParticle } from './Particles';
-import {
+  BEAM_LIFE_MS,
+  BOMB_REACH_MULTIPLIER,
   BOOSTER_BURST_COUNT,
   GRAVITY_FRACTION,
   HOLD_FRACTION,
   PARTICLE_LIFE_MS,
+  RAINBOW_COLORS,
   SHOCKWAVE_LIFE_MS,
   SHOCKWAVE_REACH,
+  SPARKLE_LIFE_MS,
+  SPARKLE_STAGGER_MS,
+  beamGeometry,
   burstPattern,
   burstsAllowed,
-} from './particleLogic';
-import { playSound } from '../audio/sounds';
-import { cueForClear } from '../audio/soundLogic';
+  sparkleOrder,
+} from "./particleLogic";
+import { playSound } from "../audio/sounds";
+import { cueForClear } from "../audio/soundLogic";
+import { boosterMeta } from "../ui/boosterMeta";
 
 export interface RenderTile {
   id: number;
@@ -140,10 +141,7 @@ export function useBoardAnimation(metrics: Metrics) {
 
         // Hold solid, THEN fade. The old version faded from the first frame, so
         // the dot was already half-gone by the time the eye found it.
-        opacity.value = withSequence(
-          withTiming(1, { duration: holdMs }),
-          withTiming(0, { duration: fadeMs }),
-        );
+        opacity.value = withSequence(withTiming(1, { duration: holdMs }), withTiming(0, { duration: fadeMs }));
       }
 
       const timer = setTimeout(() => {
@@ -164,17 +162,30 @@ export function useBoardAnimation(metrics: Metrics) {
    * does, and it costs one extra particle.
    */
   const spawnShockwave = useCallback(
-    (centre: { x: number; y: number }, color: string) => {
+    (centre: { x: number; y: number }, color: string, reachMultiplier: number = 1) => {
       const particles = particlesRef.current;
       const spawnedIds: number[] = [];
 
       // Two concentric rings: a bright white leading edge that reads instantly
       // against any pet colour, and a coloured trailing ring for character.
       // One ring alone was too easy to miss in a fast cascade.
+      /*
+       * Ring thickness.
+       *
+       * These were 0.14 and 0.10 of a tile — about 6dp and 4dp on a typical
+       * phone. Verified on device: the rings DID draw, but at that width and
+       * fading from the first frame they were simply too faint to notice, which
+       * is why every booster looked like the tiles just vanished. Roughly
+       * doubling them is what makes the blast read.
+       */
       const rings: Array<{ color: string; startScale: number; width: number }> = [
-        { color: '#FFFFFF', startScale: 0.25, width: Math.max(4, metrics.tileSize * 0.14) },
-        { color, startScale: 0.15, width: Math.max(3, metrics.tileSize * 0.1) },
+        // { color: '#FFFFFF', startScale: 0.25, width: Math.max(7, metrics.tileSize * 0.26) },
+        // { color, startScale: 0.15, width: Math.max(6, metrics.tileSize * 0.2) },
+        { color: "#FFFFFF", startScale: 0.25, width: Math.max(7, metrics.tileSize * 0.4) },
+        { color, startScale: 0.15, width: Math.max(6, metrics.tileSize * 0.3) },
       ];
+
+      const reach = metrics.tileSize * SHOCKWAVE_REACH * reachMultiplier;
 
       for (const ring of rings) {
         const id = particleIdRef.current++;
@@ -187,14 +198,24 @@ export function useBoardAnimation(metrics: Metrics) {
 
         particles.set(id, {
           id,
-          anim: { x, y, opacity, radius, color: ring.color, kind: 'shockwave', strokeWidth: ring.width },
+          anim: { x, y, opacity, radius, color: ring.color, kind: "shockwave", strokeWidth: ring.width },
         });
 
-        radius.value = withTiming(metrics.tileSize * SHOCKWAVE_REACH, {
-          duration: SHOCKWAVE_LIFE_MS,
-        });
-        opacity.value = withTiming(0, { duration: SHOCKWAVE_LIFE_MS });
+        radius.value = withTiming(reach, { duration: SHOCKWAVE_LIFE_MS });
+        // Hold solid, THEN fade — the same fix the dot particles already carry
+        // (see HOLD_FRACTION). Fading linearly from the first frame left the ring
+        // half-transparent before the eye could find it.
+        opacity.value = withSequence(
+          withTiming(1, { duration: Math.round(SHOCKWAVE_LIFE_MS * 0.35) }),
+          withTiming(0, { duration: Math.round(SHOCKWAVE_LIFE_MS * 0.65) }),
+        );
       }
+
+      // Every spawn function bumps for itself. This one used to rely on its
+      // caller doing it, which worked only because the one caller happened to.
+      // spawnBeam now calls it too, and a spawn that silently fails to render is
+      // the hardest kind of bug to see.
+      bumpParticles();
 
       const timer = setTimeout(() => {
         for (const id of spawnedIds) particles.delete(id);
@@ -204,6 +225,154 @@ export function useBoardAnimation(metrics: Metrics) {
       burstTimersRef.current.add(timer);
     },
     [metrics.tileSize, bumpParticles],
+  );
+
+  /**
+   * A rocket's beam, sweeping the cleared row or column.
+   *
+   * Built from the extreme cleared tiles rather than the board edges, so a rocket
+   * fired near an edge stops where the clear actually stopped.
+   *
+   * The `radius` SharedValue is reused as the sweep scale — the particle record
+   * has no dedicated field for it, and adding one would touch every kind. It
+   * grows 0.05 → 1 so the bar unfurls from the tap point instead of appearing
+   * whole.
+   */
+  const spawnBeam = useCallback(
+    (cleared: readonly Position[], origin: Position, color: string, horizontal: boolean) => {
+      if (cleared.length === 0) return;
+      const particles = particlesRef.current;
+
+      // Extremes along the sweep axis define the span.
+      let lo = cleared[0]!;
+      let hi = cleared[0]!;
+      for (const pos of cleared) {
+        const v = horizontal ? pos.col : pos.row;
+        if (v < (horizontal ? lo.col : lo.row)) lo = pos;
+        if (v > (horizontal ? hi.col : hi.row)) hi = pos;
+      }
+
+      const geo = beamGeometry(centreOf(lo, metrics), centreOf(hi, metrics), metrics.tileSize, horizontal);
+
+      const id = particleIdRef.current++;
+      const x = makeMutable(geo.cx);
+      const y = makeMutable(geo.cy);
+      const opacity = makeMutable(1);
+      const growth = makeMutable(0.05);
+
+      particles.set(id, {
+        id,
+        anim: {
+          x,
+          y,
+          opacity,
+          radius: growth,
+          color,
+          kind: "beam",
+          length: geo.length,
+          thickness: geo.thickness,
+          horizontal,
+        },
+      });
+
+      // Unfurl fast, then fade: the sweep is the gesture, the fade is the exhaust.
+      growth.value = withTiming(1, { duration: Math.round(BEAM_LIFE_MS * 0.35) });
+      opacity.value = withSequence(
+        withTiming(1, { duration: Math.round(BEAM_LIFE_MS * 0.35) }),
+        withTiming(0, { duration: Math.round(BEAM_LIFE_MS * 0.65) }),
+      );
+
+      // A short ring at the launch point, so the rocket has a source.
+      spawnShockwave(centreOf(origin, metrics), color, 0.5);
+
+      // Without this the beam is added to the Map but never drawn: Particles
+      // memoises its node list on [particles, version], and `particles` is a
+      // mutated Map whose identity never changes — so `version` is the only
+      // thing that can trigger the render.
+      bumpParticles();
+
+      const timer = setTimeout(() => {
+        particles.delete(id);
+        burstTimersRef.current.delete(timer);
+        bumpParticles();
+      }, BEAM_LIFE_MS + 60);
+      burstTimersRef.current.add(timer);
+    },
+    [metrics, bumpParticles, spawnShockwave],
+  );
+
+  /**
+   * A rainbow's sparkles, spreading outward from the tapped tile.
+   *
+   * A rainbow clears every tile of one pet type, scattered anywhere on the board.
+   * Lighting them all at once reads as a flat flash; ordering them by distance
+   * makes it read as something travelling out from the tap.
+   *
+   * Colours cycle through the rainbow so the effect names itself.
+   */
+  const spawnSparkles = useCallback(
+    (cleared: readonly Position[], origin: Position) => {
+      if (cleared.length === 0) return;
+      const particles = particlesRef.current;
+      const spawnedIds: number[] = [];
+
+      const ordered = sparkleOrder(cleared, origin);
+      // Bounded so a big rainbow cannot flood the particle budget.
+      const budget = Math.min(ordered.length, 14);
+      let lastDelay = 0;
+
+      for (let i = 0; i < budget; i++) {
+        const pos = ordered[i]!;
+        const centre = centreOf(pos, metrics);
+        const delay = i * SPARKLE_STAGGER_MS;
+        lastDelay = delay;
+
+        const id = particleIdRef.current++;
+        spawnedIds.push(id);
+
+        const x = makeMutable(centre.x);
+        const y = makeMutable(centre.y);
+        const opacity = makeMutable(0);
+        const radius = makeMutable(metrics.tileSize * 0.15);
+
+        particles.set(id, {
+          id,
+          anim: {
+            x,
+            y,
+            opacity,
+            radius,
+            color: RAINBOW_COLORS[i % RAINBOW_COLORS.length]!,
+            kind: 'sparkle',
+            strokeWidth: Math.max(4, metrics.tileSize * 0.13),
+          },
+        });
+
+        radius.value = withDelay(delay, withTiming(metrics.tileSize * 0.7, { duration: SPARKLE_LIFE_MS }));
+        opacity.value = withDelay(
+          delay,
+          withSequence(
+            withTiming(1, { duration: Math.round(SPARKLE_LIFE_MS * 0.25) }),
+            withTiming(0, { duration: Math.round(SPARKLE_LIFE_MS * 0.75) }),
+          ),
+        );
+      }
+
+      // Same reason as spawnBeam: the Map is mutated in place, so only a version
+      // bump makes the new particles render.
+      bumpParticles();
+
+      const timer = setTimeout(
+        () => {
+          for (const id of spawnedIds) particles.delete(id);
+          burstTimersRef.current.delete(timer);
+          bumpParticles();
+        },
+        lastDelay + SPARKLE_LIFE_MS + 60,
+      );
+      burstTimersRef.current.add(timer);
+    },
+    [metrics, bumpParticles],
   );
 
   /** Rebuilds every tile at its resting position, with no animation. */
@@ -333,9 +502,22 @@ export function useBoardAnimation(metrics: Metrics) {
       // engine tile rather than all matching the first one found.
       const claimedPowerUps = new Set<number>();
 
+      /*
+       * Which cascade steps contain a real match.
+       *
+       * A trigger that shares its step with a match needs no dwell of its own —
+       * the match's clear duration already holds the board. A trigger standing
+       * alone (a tapped booster) does, or the fall scheduled after it starts
+       * before the blast has been seen.
+       */
+      const stepsWithMatch = new Set<number>();
+      for (const event of events) {
+        if (event.type === "match") stepsWithMatch.add(event.step);
+      }
+
       for (const event of events) {
         switch (event.type) {
-          case 'swap': {
+          case "swap": {
             const fromCentre = centreOf(event.from, metrics);
             const toCentre = centreOf(event.to, metrics);
             const a = tileAt(event.from);
@@ -360,7 +542,7 @@ export function useBoardAnimation(metrics: Metrics) {
             break;
           }
 
-          case 'swapReverted': {
+          case "swapReverted": {
             // Slide out and back: tells a child "not that move" without words.
             const fromCentre = centreOf(event.from, metrics);
             const toCentre = centreOf(event.to, metrics);
@@ -393,8 +575,8 @@ export function useBoardAnimation(metrics: Metrics) {
             break;
           }
 
-          case 'match':
-          case 'powerUpTrigger': {
+          case "match":
+          case "powerUpTrigger": {
             const factor = stepSpeedFactor(event.step);
             const duration = Math.round(ANIM.clear * factor);
             const doomed: RenderTile[] = [];
@@ -404,13 +586,12 @@ export function useBoardAnimation(metrics: Metrics) {
               occupancy.delete(cellKey(pos));
             }
 
-            const isTrigger = event.type === 'powerUpTrigger';
+            const isTrigger = event.type === "powerUpTrigger";
             const step = event.step;
 
             // A powerUpTrigger carries the detonation point; a shockwave there
             // makes a booster read as an explosion rather than a normal clear.
-            const blastAt =
-              event.type === 'powerUpTrigger' ? centreOf(event.at, metrics) : null;
+            const blastAt = event.type === "powerUpTrigger" ? centreOf(event.at, metrics) : null;
 
             at(cursor, () => {
               for (const tile of doomed) {
@@ -420,18 +601,48 @@ export function useBoardAnimation(metrics: Metrics) {
 
               // A booster blast gets its own cue; ordinary clears rise in pitch
               // with cascade depth so a long chain feels like it is building.
-              playSound(isTrigger ? 'booster' : cueForClear(step), { step });
+              playSound(isTrigger ? "booster" : cueForClear(step), { step });
 
-              // The explosion effect: a shockwave ring, and a fuller burst.
-              if (blastAt) {
-                const first = doomed[0];
-                const color = first ? petVisual(first.cell.pet).color : '#FFFFFF';
-                spawnShockwave(blastAt, color);
+              /*
+               * The blast, shaped by which booster fired.
+               *
+               * All four used to draw the same ring in the colour of the first
+               * cleared pet — so a bomb over cats was orange and a bomb over
+               * turtles was green, and nothing tied the effect to the booster.
+               * `event.power` was already on the wire and simply discarded.
+               *
+               * Colour now comes from BOOSTER_META, which had the per-booster
+               * colours authored all along but rendered nowhere.
+               */
+              if (blastAt && event.type === "powerUpTrigger") {
+                const power = event.power;
+                const color = boosterMeta(power)?.color ?? "#FFFFFF";
+                switch (power) {
+                  case PowerUp.RocketH:
+                  case PowerUp.RocketV:
+                    // Direction comes from the enum, not guessed from `cleared`:
+                    // a single-tile clear would be ambiguous otherwise.
+                    spawnBeam(event.cleared, event.at, color, power === PowerUp.RocketH);
+                    break;
+                  case PowerUp.Bomb:
+                    spawnShockwave(blastAt, color, BOMB_REACH_MULTIPLIER);
+                    break;
+                  case PowerUp.Rainbow:
+                    spawnSparkles(event.cleared, event.at);
+                    break;
+                  default:
+                    spawnShockwave(blastAt, color);
+                }
               }
 
               // Bursts are budgeted: a huge cascade would otherwise spawn
-              // hundreds of particles exactly when the board is busiest.
-              const allowed = burstsAllowed(particlesRef.current.size, doomed.length);
+              // hundreds of particles exactly when the board is busiest. The
+              // per-burst size must match what spawnBurst will actually spend.
+              const allowed = burstsAllowed(
+                particlesRef.current.size,
+                doomed.length,
+                isTrigger ? BOOSTER_BURST_COUNT : undefined,
+              );
               for (let i = 0; i < allowed; i++) {
                 const tile = doomed[i];
                 if (!tile) continue;
@@ -446,13 +657,29 @@ export function useBoardAnimation(metrics: Metrics) {
               if (allowed > 0 || blastAt) bumpParticles();
             });
 
-            // Only a 'match' advances the clock; a trigger in the same step
-            // plays alongside it rather than after.
-            if (event.type === 'match') cursor += duration;
+            /*
+             * Advance the clock.
+             *
+             * A trigger used to advance it by nothing, on the reasoning that a
+             * trigger arriving alongside a match should play with it rather than
+             * after. True for that case — but a TAPPED booster emits its trigger
+             * first with no match beside it, so the following `fall` was
+             * scheduled at the same instant and the tiles dropped through the
+             * explosion. Nothing was visible.
+             *
+             * So: a trigger sharing a step with a match still costs nothing (the
+             * match's own duration covers it), but a trigger standing alone buys
+             * a short dwell for its blast to be seen.
+             */
+            if (event.type === "match") {
+              cursor += duration;
+            } else if (!stepsWithMatch.has(event.step)) {
+              cursor += ANIM.boosterDwell;
+            }
             break;
           }
 
-          case 'fall': {
+          case "fall": {
             const factor = stepSpeedFactor(event.step);
             const duration = Math.round(ANIM.fall * factor);
             const moves = event.moves;
@@ -468,10 +695,7 @@ export function useBoardAnimation(metrics: Metrics) {
             // Advancing by a fixed two-column guess left the right-hand columns
             // still mid-fall when the board was committed: they froze in the
             // air and then snapped into place.
-            const maxStagger = moves.reduce(
-              (worst, move) => Math.max(worst, move.to.col * ANIM.fallStaggerPerCol),
-              0,
-            );
+            const maxStagger = moves.reduce((worst, move) => Math.max(worst, move.to.col * ANIM.fallStaggerPerCol), 0);
 
             at(cursor, () => {
               for (const move of moves) {
@@ -482,21 +706,15 @@ export function useBoardAnimation(metrics: Metrics) {
                 // Accelerate downward with a tiny settle, so the tile has weight
                 // instead of sliding at constant speed. Horizontal shifts (rare,
                 // from diagonal gravity) just ease out.
-                tile.anim.x.value = withDelay(
-                  stagger,
-                  withTiming(target.x, { duration, easing: SETTLE_EASING }),
-                );
-                tile.anim.y.value = withDelay(
-                  stagger,
-                  withTiming(target.y, { duration, easing: FALL_EASING }),
-                );
+                tile.anim.x.value = withDelay(stagger, withTiming(target.x, { duration, easing: SETTLE_EASING }));
+                tile.anim.y.value = withDelay(stagger, withTiming(target.y, { duration, easing: FALL_EASING }));
               }
             });
             cursor += duration + maxStagger;
             break;
           }
 
-          case 'spawn': {
+          case "spawn": {
             const factor = stepSpeedFactor(event.step);
             const duration = Math.round(ANIM.spawn * factor);
             const cells = event.cells;
@@ -507,7 +725,7 @@ export function useBoardAnimation(metrics: Metrics) {
 
             at(cursor, () => {
               // One quiet rustle for the whole refill, not one per tile.
-              playSound('fall', { minGapMs: 140 });
+              playSound("fall", { minGapMs: 140 });
 
               for (const spawned of cells) {
                 const target = centreOf(spawned.at, metrics);
@@ -532,7 +750,7 @@ export function useBoardAnimation(metrics: Metrics) {
             break;
           }
 
-          case 'powerUpSpawn': {
+          case "powerUpSpawn": {
             /**
              * The engine replaces the match origin with a brand-new cell that
              * carries the power-up, then gravity may carry it elsewhere before
@@ -588,12 +806,12 @@ export function useBoardAnimation(metrics: Metrics) {
             break;
           }
 
-          case 'reshuffle':
+          case "reshuffle":
           default:
             break;
         }
 
-        if (event.type === 'match' || event.type === 'fall' || event.type === 'spawn') {
+        if (event.type === "match" || event.type === "fall" || event.type === "spawn") {
           cursor += ANIM.stepGap;
         }
       }
@@ -612,7 +830,7 @@ export function useBoardAnimation(metrics: Metrics) {
         runningRef.current = false;
       };
     },
-    [metrics, pruneToBoard, bump, bumpParticles, spawnBurst, spawnShockwave],
+    [metrics, pruneToBoard, bump, bumpParticles, spawnBurst, spawnShockwave, spawnBeam, spawnSparkles],
   );
 
   return {
