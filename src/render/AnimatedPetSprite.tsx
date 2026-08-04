@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Group } from '@shopify/react-native-skia';
+import { Group, type SkImage } from '@shopify/react-native-skia';
 import { useDerivedValue, type SharedValue } from 'react-native-reanimated';
 import { PetShape, PowerBadge } from './PetSprite';
 import { PetType, PowerUp } from '../game/types';
@@ -17,6 +17,14 @@ interface AnimatedPetSpriteProps {
   power: PowerUp;
   size: number;
   anim: TileAnim;
+  /**
+   * Artwork for this pet, or null while it decodes.
+   *
+   * Passed in rather than loaded here on purpose. useImage is a hook, and there
+   * is one instance of this component per tile — loading here would mean 64 hooks
+   * fetching the same six images. BoardCanvas loads them once instead.
+   */
+  image?: SkImage | null;
 }
 
 /**
@@ -33,6 +41,7 @@ export const AnimatedPetSprite = React.memo(function AnimatedPetSprite({
   power,
   size,
   anim,
+  image,
 }: AnimatedPetSpriteProps) {
   // Translate to the tile centre, scale about that centre, then draw the shape
   // which is authored around (0, 0).
@@ -41,18 +50,23 @@ export const AnimatedPetSprite = React.memo(function AnimatedPetSprite({
     [anim.x, anim.y, anim.scale],
   );
 
-  // The pet drawing is a fixed tree of ~6 shapes that only depends on
-  // pet/power/size. Memoising it means a cascade re-render — which fires often
-  // as tiles spawn — reuses this tree instead of rebuilding every shape for
-  // all 64 tiles. Pure CPU-side saving; the picture is identical.
+  // The pet drawing depends only on pet/power/size/image. Memoising it means a
+  // cascade re-render — which fires often as tiles spawn — reuses this tree
+  // instead of rebuilding every shape for all 64 tiles. Pure CPU-side saving;
+  // the picture is identical.
+  //
+  // `image` MUST stay in the deps. It arrives as null and becomes an SkImage once
+  // decoding finishes, so omitting it would freeze every tile on the vector
+  // fallback forever — the same silent-stale-render bug the particle layer hit
+  // when a spawn did not bump its version.
   const body = useMemo(
     () => (
       <>
-        <PetShape pet={pet} cx={0} cy={0} size={size} />
+        <PetShape pet={pet} cx={0} cy={0} size={size} image={image} />
         <PowerBadge power={power} cx={0} cy={0} size={size} />
       </>
     ),
-    [pet, power, size],
+    [pet, power, size, image],
   );
 
   return (

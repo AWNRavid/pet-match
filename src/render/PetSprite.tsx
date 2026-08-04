@@ -1,7 +1,15 @@
 import React from 'react';
-import { Circle, Group, Path, RoundedRect } from '@shopify/react-native-skia';
+import {
+  Circle,
+  Group,
+  Image,
+  Path,
+  RoundedRect,
+  type SkImage,
+} from '@shopify/react-native-skia';
 import { petVisual } from '../game/pets';
 import { PetType, PowerUp } from '../game/types';
+import { PET_IMAGE_FRACTION } from './animationConfig';
 
 interface PetSpriteProps {
   pet: PetType;
@@ -16,17 +24,52 @@ interface PetSpriteProps {
 }
 
 /**
- * Draws one pet as vector shapes.
+ * Draws one pet — artwork when it is loaded, vector shapes when it is not.
  *
  * Each pet has a distinct silhouette on top of its distinct colour. That
  * redundancy is deliberate: around 8% of boys have a colour vision deficiency,
  * and the players are young children, so the board must stay readable when
- * colour alone cannot be relied on.
+ * colour alone cannot be relied on. The artwork was checked against that rule —
+ * desaturated to greyscale at real render size, all six stay distinguishable by
+ * shape alone (pointed ears, long ears, crest and beak, shell ring, seed).
+ *
+ * The vector path is NOT dead code. useImage returns null while an asset is still
+ * decoding, so without it the board would flash empty on first render; and the
+ * shapes remain the fallback if artwork is ever missing from a build.
  */
-export function PetShape({ pet, cx, cy, size }: { pet: PetType; cx: number; cy: number; size: number }) {
+export function PetShape({
+  pet,
+  cx,
+  cy,
+  size,
+  image,
+}: {
+  pet: PetType;
+  cx: number;
+  cy: number;
+  size: number;
+  image?: SkImage | null;
+}) {
   const visual = petVisual(pet);
   const r = size * 0.3;
   const { color, accent } = visual;
+
+  if (image) {
+    // Inset so the booster badges keep the empty margin they need for contrast —
+    // see PET_IMAGE_FRACTION.
+    const drawn = size * PET_IMAGE_FRACTION;
+    return (
+      <Image
+        image={image}
+        x={cx - drawn / 2}
+        y={cy - drawn / 2}
+        width={drawn}
+        height={drawn}
+        // The art is square; contain keeps it square whatever the tile becomes.
+        fit="contain"
+      />
+    );
+  }
 
   switch (visual.silhouette) {
     case 'pointyEars': {
@@ -169,6 +212,22 @@ export function PowerBadge({ power, cx, cy, size }: { power: PowerUp; cx: number
     const colors = ['#FF5252', '#FFB300', '#FFEB3B', '#4CAF50', '#2196F3', '#9C27B0'];
     return (
       <Group>
+        {/*
+          Dark backing ring under the arcs.
+
+          Measured against the #2B3A67 board: the purple arc lands at 1.2:1
+          contrast and the red at 1.9:1 — both too low to read on their own. The
+          six arcs together still register as a ring, but a backing lifts the weak
+          two to match the rest, and costs one circle.
+        */}
+        <Circle
+          cx={cx}
+          cy={cy}
+          r={r * 1.28}
+          color="#20140A"
+          style="stroke"
+          strokeWidth={size * 0.13}
+        />
         {colors.map((color, index) => {
           const start = (Math.PI / 3) * index - Math.PI / 2;
           const end = start + Math.PI / 3;
@@ -191,15 +250,34 @@ export function PowerBadge({ power, cx, cy, size }: { power: PowerUp; cx: number
   }
 
   if (power === PowerUp.Bomb) {
+    /*
+     * Dark backing under a white ring, the same trick the rocket arrow uses.
+     *
+     * This was a single #37474F ring, and on device it was almost invisible:
+     * that blue-grey sits within a few percent luminance of the #2B3A67 board
+     * background, so the badge vanished into it. Verified from a screenshot —
+     * the rocket arrow beside it read clearly because it already carried a dark
+     * backing stroke, while the bomb had none.
+     */
     return (
-      <Circle
-        cx={cx}
-        cy={cy}
-        r={r * 1.3}
-        color="#37474F"
-        style="stroke"
-        strokeWidth={size * 0.08}
-      />
+      <Group>
+        <Circle
+          cx={cx}
+          cy={cy}
+          r={r * 1.3}
+          color="#20140A"
+          style="stroke"
+          strokeWidth={size * 0.13}
+        />
+        <Circle
+          cx={cx}
+          cy={cy}
+          r={r * 1.3}
+          color="#FFFFFF"
+          style="stroke"
+          strokeWidth={size * 0.06}
+        />
+      </Group>
     );
   }
 

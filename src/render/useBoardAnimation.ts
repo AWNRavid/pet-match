@@ -1,9 +1,24 @@
 import { useCallback, useRef, useState } from "react";
-import { Easing, makeMutable, withDelay, withSequence, withTiming, type SharedValue } from "react-native-reanimated";
+import {
+  Easing,
+  cancelAnimation,
+  makeMutable,
+  withDelay,
+  withSequence,
+  withTiming,
+  type SharedValue,
+} from "react-native-reanimated";
 import { getCell } from "../game/board";
 import { petVisual } from "../game/pets";
 import { Board, Cell, GameEvent, Position, PowerUp } from "../game/types";
-import { ANIM, CLEAR_SCALE, SPAWN_SCALE, stepSpeedFactor } from "./animationConfig";
+import {
+  ANIM,
+  CLEAR_SCALE,
+  SPAWN_SCALE,
+  cascadePullback,
+  fallDurationForDistance,
+  stepSpeedFactor,
+} from "./animationConfig";
 import type { TileAnim } from "./AnimatedPetSprite";
 import type { LiveParticle } from "./Particles";
 import {
@@ -12,6 +27,7 @@ import {
   BOOSTER_BURST_COUNT,
   GRAVITY_FRACTION,
   HOLD_FRACTION,
+  MAX_PARTICLES,
   PARTICLE_LIFE_MS,
   RAINBOW_COLORS,
   SHOCKWAVE_LIFE_MS,
@@ -47,6 +63,19 @@ interface Metrics {
  */
 const FALL_EASING = Easing.bezier(0.35, 0.0, 0.35, 1.15);
 const SETTLE_EASING = Easing.out(Easing.quad);
+/**
+ * Clearing tiles: move most of the way early, then ease out.
+ *
+ * The clear had no easing at all, so it inherited Reanimated's default
+ * inOut(quad) — which spends its first frames barely moving. Over a 200ms window
+ * on a device dropping frames, the tile could still be near full size when it
+ * was cut off, so the pop never registered. Front-loading the motion means the
+ * shrink is unmistakable within the first frame or two.
+ */
+const CLEAR_EASING = Easing.out(Easing.cubic);
+
+/** Recycled particle shared-value slots. See takeFromPool for why. */
+const POOL_SIZE = MAX_PARTICLES + 24;
 
 function centreOf(pos: Position, metrics: Metrics): { x: number; y: number } {
   return {
@@ -102,6 +131,52 @@ export function useBoardAnimation(metrics: Metrics) {
   const bumpParticles = useCallback(() => setParticleVersion((value) => value + 1), []);
 
   /**
+   * Pre-allocated shared values for particles, reused instead of recreated.
+   *
+   * This is the main fix for clear-time jank. Measured on device with
+   * `dumpsys gfxinfo`: 45.8% janky frames during play, 61 missed vsyncs, while
+   * the GPU sat at 11ms in the 90th percentile — so the stall was CPU-side, not
+   * drawing.
+   *
+   * The cause was here. Every clear allocated a fresh makeMutable per particle
+   * axis: a 20-tile clear meant ~180 new JSI host objects plus ~180 animation
+   * objects in ONE synchronous callback, then threw them all away 800ms later
+   * for the GC to collect. Reanimated's own docs discourage makeMutable outside
+   * a hook for exactly this reason.
+   *
+   * Sized above MAX_PARTICLES on purpose. burstsAllowed caps the DOT budget at
+   * MAX_PARTICLES, but booster effects — up to 14 sparkles, two shockwave rings,
+   * a beam — are spawned outside that budget. A pool of exactly MAX_PARTICLES
+   * would wrap mid-clear and hand out a slot still driving a live particle,
+   * which reads as a dot teleporting across the board. The headroom covers the
+   * worst case (60 dots + 14 sparkles + 2 rings + 1 beam).
+   */
+  const poolRef = useRef<Array<{ x: SharedValue<number>; y: SharedValue<number>; opacity: SharedValue<number>; radius: SharedValue<number> }> | null>(null);
+  const poolCursorRef = useRef(0);
+
+  const takeFromPool = useCallback(() => {
+    if (poolRef.current === null) {
+      poolRef.current = Array.from({ length: POOL_SIZE }, () => ({
+        x: makeMutable(0),
+        y: makeMutable(0),
+        opacity: makeMutable(0),
+        radius: makeMutable(0),
+      }));
+    }
+    const pool = poolRef.current;
+    const slot = pool[poolCursorRef.current % pool.length]!;
+    poolCursorRef.current += 1;
+    // Cancel whatever the previous occupant was doing. Without this a recycled
+    // slot inherits an in-flight animation and the new particle drifts off along
+    // the old one's path.
+    cancelAnimation(slot.x);
+    cancelAnimation(slot.y);
+    cancelAnimation(slot.opacity);
+    cancelAnimation(slot.radius);
+    return slot;
+  }, []);
+
+  /**
    * Sprays a short-lived burst of pet-coloured dots from a cleared tile.
    *
    * Colour comes from petVisual so a burst always matches the animal that just
@@ -125,9 +200,11 @@ export function useBoardAnimation(metrics: Metrics) {
       for (const seed of seeds) {
         const id = particleIdRef.current++;
         spawnedIds.push(id);
-        const x = makeMutable(centre.x);
-        const y = makeMutable(centre.y);
-        const opacity = makeMutable(1);
+        // Recycled, not allocated. See takeFromPool.
+        const { x, y, opacity } = takeFromPool();
+        x.value = centre.x;
+        y.value = centre.y;
+        opacity.value = 1;
 
         particles.set(id, {
           id,
@@ -151,7 +228,7 @@ export function useBoardAnimation(metrics: Metrics) {
       }, PARTICLE_LIFE_MS + 60);
       burstTimersRef.current.add(timer);
     },
-    [metrics.tileSize, bumpParticles],
+    [metrics.tileSize, bumpParticles, takeFromPool],
   );
 
   /**
@@ -191,10 +268,11 @@ export function useBoardAnimation(metrics: Metrics) {
         const id = particleIdRef.current++;
         spawnedIds.push(id);
 
-        const x = makeMutable(centre.x);
-        const y = makeMutable(centre.y);
-        const opacity = makeMutable(1);
-        const radius = makeMutable(metrics.tileSize * ring.startScale);
+        const { x, y, opacity, radius } = takeFromPool();
+        x.value = centre.x;
+        y.value = centre.y;
+        opacity.value = 1;
+        radius.value = metrics.tileSize * ring.startScale;
 
         particles.set(id, {
           id,
@@ -224,7 +302,7 @@ export function useBoardAnimation(metrics: Metrics) {
       }, SHOCKWAVE_LIFE_MS + 60);
       burstTimersRef.current.add(timer);
     },
-    [metrics.tileSize, bumpParticles],
+    [metrics.tileSize, bumpParticles, takeFromPool],
   );
 
   /**
@@ -255,10 +333,11 @@ export function useBoardAnimation(metrics: Metrics) {
       const geo = beamGeometry(centreOf(lo, metrics), centreOf(hi, metrics), metrics.tileSize, horizontal);
 
       const id = particleIdRef.current++;
-      const x = makeMutable(geo.cx);
-      const y = makeMutable(geo.cy);
-      const opacity = makeMutable(1);
-      const growth = makeMutable(0.05);
+      const { x, y, opacity, radius: growth } = takeFromPool();
+      x.value = geo.cx;
+      y.value = geo.cy;
+      opacity.value = 1;
+      growth.value = 0.05;
 
       particles.set(id, {
         id,
@@ -298,7 +377,7 @@ export function useBoardAnimation(metrics: Metrics) {
       }, BEAM_LIFE_MS + 60);
       burstTimersRef.current.add(timer);
     },
-    [metrics, bumpParticles, spawnShockwave],
+    [metrics, bumpParticles, spawnShockwave, takeFromPool],
   );
 
   /**
@@ -330,10 +409,11 @@ export function useBoardAnimation(metrics: Metrics) {
         const id = particleIdRef.current++;
         spawnedIds.push(id);
 
-        const x = makeMutable(centre.x);
-        const y = makeMutable(centre.y);
-        const opacity = makeMutable(0);
-        const radius = makeMutable(metrics.tileSize * 0.15);
+        const { x, y, opacity, radius } = takeFromPool();
+        x.value = centre.x;
+        y.value = centre.y;
+        opacity.value = 0;
+        radius.value = metrics.tileSize * 0.15;
 
         particles.set(id, {
           id,
@@ -372,7 +452,7 @@ export function useBoardAnimation(metrics: Metrics) {
       );
       burstTimersRef.current.add(timer);
     },
-    [metrics, bumpParticles],
+    [metrics, bumpParticles, takeFromPool],
   );
 
   /** Rebuilds every tile at its resting position, with no animation. */
@@ -470,6 +550,18 @@ export function useBoardAnimation(metrics: Metrics) {
       const tiles = tilesRef.current;
       const timers: ReturnType<typeof setTimeout>[] = [];
       let cursor = 0;
+      /**
+       * Cascade step of the last event seen, so the gap between steps is added
+       * once rather than once per event. Null until the first stepped event.
+       */
+      let lastStep: number | null = null;
+      /** Where the current cascade step began, so its length can be measured. */
+      let stepStartCursor = 0;
+      /**
+       * How long the fall in the current step lasts, so the refill that follows
+       * can be pulled back to overlap it.
+       */
+      let lastFallDuration = 0;
 
       const at = (delay: number, fn: () => void) => {
         timers.push(setTimeout(fn, delay));
@@ -595,8 +687,13 @@ export function useBoardAnimation(metrics: Metrics) {
 
             at(cursor, () => {
               for (const tile of doomed) {
-                tile.anim.scale.value = withTiming(CLEAR_SCALE, { duration });
-                tile.anim.opacity.value = withTiming(0, { duration });
+                // CLEAR_EASING, not the default. This was the one motion in the
+                // file with no authored curve, and Reanimated's default
+                // inOut(quad) starts slow — so on a frame that arrives late the
+                // tile had barely moved before it vanished, which reads as a
+                // teleport rather than a pop.
+                tile.anim.scale.value = withTiming(CLEAR_SCALE, { duration, easing: CLEAR_EASING });
+                tile.anim.opacity.value = withTiming(0, { duration, easing: CLEAR_EASING });
               }
 
               // A booster blast gets its own cue; ordinary clears rise in pitch
@@ -680,8 +777,6 @@ export function useBoardAnimation(metrics: Metrics) {
           }
 
           case "fall": {
-            const factor = stepSpeedFactor(event.step);
-            const duration = Math.round(ANIM.fall * factor);
             const moves = event.moves;
 
             for (const move of moves) {
@@ -691,11 +786,24 @@ export function useBoardAnimation(metrics: Metrics) {
               occupancy.set(cellKey(move.to), move.id);
             }
 
-            // The clock must cover the LATEST-starting tile, not an average.
-            // Advancing by a fixed two-column guess left the right-hand columns
-            // still mid-fall when the board was committed: they froze in the
-            // air and then snapped into place.
-            const maxStagger = moves.reduce((worst, move) => Math.max(worst, move.to.col * ANIM.fallStaggerPerCol), 0);
+            /*
+             * The clock must cover the LATEST-FINISHING tile, not an average.
+             *
+             * Durations now vary per tile (see fallDurationForDistance), so the
+             * worst case is start + duration for each move, maximised. Advancing
+             * by anything less commits the board while a tile is still in the
+             * air, and pruneToBoard hard-assigns positions — the freeze-then-snap
+             * bug this comment has guarded since a fixed two-column guess caused
+             * it.
+             */
+            let latestEnd = 0;
+            for (const move of moves) {
+              const stagger = move.to.col * ANIM.fallStaggerPerCol;
+              const rows = Math.abs(move.to.row - move.from.row);
+              latestEnd = Math.max(latestEnd, stagger + fallDurationForDistance(event.step, rows));
+            }
+            // Remembered so the refill after this fall can start before it ends.
+            lastFallDuration = latestEnd;
 
             at(cursor, () => {
               for (const move of moves) {
@@ -703,6 +811,10 @@ export function useBoardAnimation(metrics: Metrics) {
                 if (!tile) continue;
                 const target = centreOf(move.to, metrics);
                 const stagger = move.to.col * ANIM.fallStaggerPerCol;
+                const rows = Math.abs(move.to.row - move.from.row);
+                // Scaled by drop distance: a one-row nudge no longer hangs in the
+                // air as long as a full-board drop.
+                const duration = fallDurationForDistance(event.step, rows);
                 // Accelerate downward with a tiny settle, so the tile has weight
                 // instead of sliding at constant speed. Horizontal shifts (rare,
                 // from diagonal gravity) just ease out.
@@ -710,7 +822,7 @@ export function useBoardAnimation(metrics: Metrics) {
                 tile.anim.y.value = withDelay(stagger, withTiming(target.y, { duration, easing: FALL_EASING }));
               }
             });
-            cursor += duration + maxStagger;
+            cursor += latestEnd;
             break;
           }
 
@@ -723,7 +835,24 @@ export function useBoardAnimation(metrics: Metrics) {
               occupancy.set(cellKey(spawned.at), spawned.id);
             }
 
-            at(cursor, () => {
+            /*
+             * Start the refill BEFORE the fall above it has finished.
+             *
+             * Waiting for the fall to complete left the board motionless between
+             * the two, which is most of what made a cascade read as a sequence of
+             * separate jerks. Real match-3 boards drop the new tiles while the
+             * survivors are still moving.
+             *
+             * Clamped to the fall's own length, so a refill can never be scheduled
+             * before the fall it overlaps has started — and never before zero.
+             */
+            const pullback = Math.min(
+              lastFallDuration,
+              Math.round(lastFallDuration * (1 - ANIM.fallSpawnOverlap)),
+            );
+            const spawnAt = Math.max(0, cursor - pullback);
+
+            at(spawnAt, () => {
               // One quiet rustle for the whole refill, not one per tile.
               playSound("fall", { minGapMs: 140 });
 
@@ -746,7 +875,20 @@ export function useBoardAnimation(metrics: Metrics) {
               }
               bump();
             });
-            cursor += duration;
+            /*
+             * The clock must reach where the refill ENDS, not merely advance by
+             * its duration.
+             *
+             * Because the refill started `pullback` ms early, adding the full
+             * duration would over-count by exactly that much — and under-counting
+             * is the dangerous direction: pruneToBoard hard-assigns positions, so
+             * a tile still in the air when the board commits freezes and snaps.
+             * Computing the absolute end and taking the later of the two keeps
+             * the guarantee the fall case documents.
+             */
+            cursor = Math.max(cursor, spawnAt + duration);
+            // Consumed; a later step recomputes it from its own fall.
+            lastFallDuration = 0;
             break;
           }
 
@@ -811,15 +953,51 @@ export function useBoardAnimation(metrics: Metrics) {
             break;
         }
 
-        if (event.type === "match" || event.type === "fall" || event.type === "spawn") {
-          cursor += ANIM.stepGap;
+        /*
+         * One gap per cascade STEP, not per event.
+         *
+         * This used to fire for match, fall AND spawn — three times per step,
+         * 180ms instead of 60. The constant's own comment says "pause between
+         * cascade steps", so that was never the intent, and it was the single
+         * biggest contributor to a measured 1097ms of motionless board between a
+         * clear and the next movement.
+         *
+         * Tracking the step number handles the shapes the engine actually emits:
+         * a step with no refill, or a booster trigger that arrives alone.
+         */
+        // swap/swapReverted carry no step — they precede the cascade entirely.
+        if ('step' in event && event.step !== lastStep) {
+          if (lastStep !== null) {
+            cursor += ANIM.stepGap;
+            /*
+             * Start the next cascade step BEFORE this one has finished settling.
+             *
+             * Steps used to run strictly back to back, which made a 4-step
+             * cascade block input for ~2.5 seconds. Nothing in the data demands
+             * that: the engine resolves the whole board up front, and fall moves
+             * address tiles by id, so the next step is fully known while this one
+             * is still animating.
+             *
+             * A tile caught by both steps is not a problem — the new withTiming
+             * interpolates from wherever it currently is, so it curves mid-air
+             * rather than landing and dropping again. That is what continuous
+             * gravity looks like.
+             *
+             * cascadePullback clamps to the fall duration, so the next clear can
+             * never fire before the tiles it is about to destroy have started
+             * falling.
+             */
+            cursor = Math.max(0, cursor - cascadePullback(cursor - stepStartCursor, lastFallDuration));
+          }
+          lastStep = event.step;
+          stepStartCursor = cursor;
         }
       }
 
       // Settle onto the authoritative board once the last animation lands.
-      // The margin is generous on purpose: pruneToBoard hard-assigns positions,
-      // so committing even slightly early visibly snaps a tile mid-flight.
-      at(cursor + 140, () => {
+      // pruneToBoard hard-assigns positions, so committing even slightly early
+      // visibly snaps a tile mid-flight.
+      at(cursor + ANIM.commitMargin, () => {
         pruneToBoard(finalBoard);
         runningRef.current = false;
         onComplete();

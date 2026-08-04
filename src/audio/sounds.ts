@@ -1,5 +1,5 @@
 import { createAudioPlayer, setAudioModeAsync, type AudioPlayer } from "expo-audio";
-import { MIN_REPEAT_MS, SoundKey, mayPlay, volumeForStep } from "./soundLogic";
+import { MIN_REPEAT_MS, SOUND_KEYS, SoundKey, mayPlay, volumeForStep } from "./soundLogic";
 
 /**
  * Sound effect playback.
@@ -93,6 +93,26 @@ export async function initAudio(): Promise<void> {
     await setAudioModeAsync({ playsInSilentMode: true });
   } catch {
     // Audio mode is a nicety; failing to set it must not break the game.
+  }
+
+  /*
+   * Build every player pool now, while nothing is animating.
+   *
+   * poolFor is lazy, so the FIRST play of a cue used to construct three native
+   * AudioPlayers synchronously on the JS thread — and for `match`/`cascade` that
+   * moment is exactly when tiles are being cleared, the busiest frame in the
+   * game. Worse, cueForClear picks a different cue by cascade depth, so a deep
+   * chain paid the construction cost again partway through.
+   *
+   * Doing it here moves that work to a frame where the board is idle. Wrapped
+   * individually so one bad asset cannot stop the rest from warming.
+   */
+  for (const key of SOUND_KEYS) {
+    try {
+      poolFor(key);
+    } catch {
+      // poolFor already caches null on failure; nothing more to do.
+    }
   }
 }
 

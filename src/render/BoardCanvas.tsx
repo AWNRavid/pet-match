@@ -1,8 +1,9 @@
 import React, { useMemo } from 'react';
-import { Canvas, Group, RoundedRect } from '@shopify/react-native-skia';
-import { Board, Position } from '../game/types';
+import { Canvas, Group, RoundedRect, useImage } from '@shopify/react-native-skia';
+import { Board, PetType, Position } from '../game/types';
 import { AnimatedPetSprite } from './AnimatedPetSprite';
 import { Particles, type LiveParticle } from './Particles';
+import { petImageSource } from './petImages';
 import type { RenderTile } from './useBoardAnimation';
 
 interface BoardCanvasProps {
@@ -68,6 +69,37 @@ export const BoardCanvas = React.memo(function BoardCanvas({
 }: BoardCanvasProps) {
   const { tileSize, padding } = useMemo(() => boardMetrics(board, size), [board, size]);
 
+  /*
+   * Pet artwork, loaded once for the whole board.
+   *
+   * Six calls, spelled out one per pet, because useImage is a hook: the call
+   * count has to be identical on every render, so it cannot be looped. That also
+   * rules out loading inside AnimatedPetSprite — there is one of those per tile,
+   * which would mean 64 hooks fetching and decoding the same six images on
+   * hardware the README already flags as a constraint (3GB Android phones).
+   *
+   * Each returns null until its asset finishes decoding; PetShape falls back to
+   * the vector silhouette for that window.
+   */
+  const catImage = useImage(petImageSource(PetType.Cat));
+  const dogImage = useImage(petImageSource(PetType.Dog));
+  const rabbitImage = useImage(petImageSource(PetType.Rabbit));
+  const birdImage = useImage(petImageSource(PetType.Bird));
+  const turtleImage = useImage(petImageSource(PetType.Turtle));
+  const hamsterImage = useImage(petImageSource(PetType.Hamster));
+
+  const petImages = useMemo(
+    () => ({
+      [PetType.Cat]: catImage,
+      [PetType.Dog]: dogImage,
+      [PetType.Rabbit]: rabbitImage,
+      [PetType.Bird]: birdImage,
+      [PetType.Turtle]: turtleImage,
+      [PetType.Hamster]: hamsterImage,
+    }),
+    [catImage, dogImage, rabbitImage, birdImage, turtleImage, hamsterImage],
+  );
+
   const cells = useMemo(() => {
     const nodes: React.ReactNode[] = [];
     for (let row = 0; row < board.rows; row++) {
@@ -100,13 +132,18 @@ export const BoardCanvas = React.memo(function BoardCanvas({
           power={tile.cell.power}
           size={tileSize}
           anim={tile.anim}
+          image={petImages[tile.cell.pet]}
         />,
       );
     }
     return nodes;
     // `version` is the intentional trigger: it changes when tiles are added or
     // removed. Movement never re-renders — it flows through SharedValues.
-  }, [tiles, tileSize, version]);
+    //
+    // `petImages` belongs here too: its identity changes once when the artwork
+    // finishes decoding, and that one rebuild is what swaps every tile from the
+    // vector fallback to the image.
+  }, [tiles, tileSize, version, petImages]);
 
   return (
     <Canvas style={{ width: size, height: size }}>
